@@ -10,6 +10,10 @@ import CoreData
 import Foundation
 import os
 
+extension Notification.Name {
+    static let historicalGlucoseDataDeleted = Notification.Name("historicalGlucoseDataDeleted")
+}
+
 // MARK: - Clean Data Models
 
 /// The amount and date range of one historical Core Data entity.
@@ -51,9 +55,10 @@ struct CleanDataSelection: Sendable {
     let includesBgReadings: Bool
     let includesTreatments: Bool
     let includesDeviceStatus: Bool
+    var includesCalibrations = false
 
     var hasSelection: Bool {
-        includesBgReadings || includesTreatments || includesDeviceStatus
+        includesBgReadings || includesTreatments || includesDeviceStatus || includesCalibrations
     }
 }
 
@@ -191,13 +196,8 @@ final class DataManagementService: @unchecked Sendable {
                     includesUndatedTreatments: rangeMode == .all
                 ))
                 : 0
-            let calibrationCount = selection.includesBgReadings
-                ? try context.count(for: self.calibrationFetchRequest(
-                    fromDate: fromDate,
-                    throughDate: throughDate,
-                    afterDeletingSelectedBgReadings: true
-                ))
-                : 0
+            let calibrationRequest = self.calibrationDeletionRequest(selection: selection, fromDate: fromDate, throughDate: throughDate)
+            let calibrationCount = try calibrationRequest.map { try context.count(for: $0) } ?? 0
             let deviceStatusCount = selection.includesDeviceStatus
                 ? try context.count(for: self.nightscoutDeviceStatusFetchRequest(fromDate: fromDate, throughDate: throughDate))
                 : 0
@@ -217,7 +217,7 @@ final class DataManagementService: @unchecked Sendable {
             createdAt: Date()
         )
         trace(
-            "in cleanDataDeletionPlan, preview created. mode = %{public}@, from = %{public}@, through = %{public}@, BG readings = %{public}@, treatments = %{public}@, Nightscout devicestatus = %{public}@, unused calibrations = %{public}@",
+            "in cleanDataDeletionPlan, preview created. mode = %{public}@, from = %{public}@, through = %{public}@, BG readings = %{public}@, treatments = %{public}@, Nightscout devicestatus = %{public}@, calibrations = %{public}@",
             log: log,
             category: ConstantsLog.categoryDataManagement,
             type: .info,
@@ -241,103 +241,56 @@ final class DataManagementService: @unchecked Sendable {
         let context = coreDataManager.privateManagedObjectContext
         let execution = try await context.perform {
             let storeSizeBeforeInBytes = self.storeSizeInBytes(on: context)
-            var deletedObjectIDURLs = [URL]()
-
-            let currentBgReadingCount = plan.selection.includesBgReadings
-                ? try context.count(for: self.bgReadingFetchRequest(fromDate: plan.fromDate, throughDate: plan.throughDate))
-                : 0
-            let currentTreatmentCount = plan.selection.includesTreatments
-                ? try context.count(for: self.treatmentFetchRequest(
-                    fromDate: plan.fromDate,
-                    throughDate: plan.throughDate,
-                    includesUndatedTreatments: plan.rangeMode == .all
-                ))
-                : 0
-            let currentCalibrationCount = plan.selection.includesBgReadings
-                ? try context.count(for: self.calibrationFetchRequest(
-                    fromDate: plan.fromDate,
-                    throughDate: plan.throughDate,
-                    afterDeletingSelectedBgReadings: true
-                ))
-                : 0
-            let currentDeviceStatusCount = plan.selection.includesDeviceStatus
-                ? try context.count(for: self.nightscoutDeviceStatusFetchRequest(fromDate: plan.fromDate, throughDate: plan.throughDate))
-                : 0
-            guard currentBgReadingCount == plan.bgReadingCount,
-                  currentTreatmentCount == plan.treatmentCount,
-                  currentDeviceStatusCount == plan.deviceStatusCount,
-                  currentCalibrationCount == plan.calibrationCount
-            else {
+            let readingRequest = plan.selection.includesBgReadings
+                ? self.bgReadingFetchRequest(fromDate: plan.fromDate, throughDate: plan.throughDate)
+                : nil
+            let treatmentRequest = plan.selection.includesTreatments
+                ? self.treatmentFetchRequest(fromDate: plan.fromDate, throughDate: plan.throughDate, includesUndatedTreatments: plan.rangeMode == .all)
+                : nil
+            let deviceStatusRequest = plan.selection.includesDeviceStatus
+                ? self.nightscoutDeviceStatusFetchRequest(fromDate: plan.fromDate, throughDate: plan.throughDate)
+                : nil
+            let calibrationRequest = self.calibrationDeletionRequest(selection: plan.selection, fromDate: plan.fromDate, throughDate: plan.throughDate)
+            let requests = [readingRequest, treatmentRequest, deviceStatusRequest, calibrationRequest]
+            let counts = try requests.map { request in
+                try request.map { try context.count(for: $0) } ?? 0
+            }
+            guard counts == [plan.bgReadingCount, plan.treatmentCount, plan.deviceStatusCount, plan.calibrationCount] else {
                 throw CleanDataError.storedDataChanged
             }
 
-            let bgReadingCount: Int
-            if plan.selection.includesBgReadings {
-                let result = try self.executeBatchDelete(
-                    fetchRequest: self.bgReadingFetchRequest(fromDate: plan.fromDate, throughDate: plan.throughDate),
-                    on: context
+            let hasLinkedReadings = try readingRequest.map { request in
+                let linkedReadings = NSFetchRequest<NSFetchRequestResult>(entityName: "BgReading")
+                linkedReadings.predicate = NSCompoundPredicate(andPredicateWithSubpredicates:
+                    [request.predicate, NSPredicate(format: "calibration != nil")].compactMap { $0 }
                 )
-                bgReadingCount = result.count
-                deletedObjectIDURLs.append(contentsOf: result.objectIDURLs)
-            } else {
-                bgReadingCount = 0
-            }
+                return try context.count(for: linkedReadings) > 0
+            } ?? false
 
-            let treatmentCount: Int
-            if plan.selection.includesTreatments {
-                let result = try self.executeBatchDelete(
-                    fetchRequest: self.treatmentFetchRequest(
-                        fromDate: plan.fromDate,
-                        throughDate: plan.throughDate,
-                        includesUndatedTreatments: plan.rangeMode == .all
-                    ),
-                    on: context
-                )
-                treatmentCount = result.count
-                deletedObjectIDURLs.append(contentsOf: result.objectIDURLs)
+            let deletedObjectIDURLs: [URL]
+            let updatedObjectIDURLs: [URL]
+            let deletedCounts: [Int]
+            if plan.calibrationCount > 0 || hasLinkedReadings {
+                // Core Data batch deletes cannot maintain the inverse Deny relationship.
+                let changes = try self.deleteManagedObjects(requests.compactMap { $0 }, on: context)
+                deletedObjectIDURLs = changes.deleted
+                updatedObjectIDURLs = changes.updated
+                deletedCounts = counts
             } else {
-                treatmentCount = 0
-            }
-
-            let deviceStatusCount: Int
-            if plan.selection.includesDeviceStatus {
-                let result = try self.executeBatchDelete(
-                    fetchRequest: self.nightscoutDeviceStatusFetchRequest(
-                        fromDate: plan.fromDate,
-                        throughDate: plan.throughDate
-                    ),
-                    on: context
-                )
-                deviceStatusCount = result.count
-                deletedObjectIDURLs.append(contentsOf: result.objectIDURLs)
-            } else {
-                deviceStatusCount = 0
-            }
-
-            let calibrationCount: Int
-            if plan.selection.includesBgReadings {
-                let result = try self.executeBatchDelete(
-                    fetchRequest: self.calibrationFetchRequest(
-                        fromDate: plan.fromDate,
-                        throughDate: plan.throughDate,
-                        afterDeletingSelectedBgReadings: false
-                    ),
-                    on: context
-                )
-                calibrationCount = result.count
-                deletedObjectIDURLs.append(contentsOf: result.objectIDURLs)
-            } else {
-                calibrationCount = 0
+                let results = try requests.map { request in
+                    try request.map { try self.executeBatchDelete(fetchRequest: $0, on: context) } ?? (count: 0, objectIDURLs: [])
+                }
+                deletedObjectIDURLs = results.flatMap(\.objectIDURLs)
+                updatedObjectIDURLs = []
+                deletedCounts = results.map(\.count)
             }
 
             let remainingBgReadings = try self.bgReadingInventory(on: context)
             let remainingTreatments = try self.treatmentInventory(on: context)
             return (
-                bgReadingCount,
-                treatmentCount,
-                deviceStatusCount,
-                calibrationCount,
+                deletedCounts,
                 deletedObjectIDURLs,
+                updatedObjectIDURLs,
                 storeSizeBeforeInBytes,
                 self.storeSizeInBytes(on: context),
                 remainingBgReadings.firstDate,
@@ -345,20 +298,25 @@ final class DataManagementService: @unchecked Sendable {
             )
         }
 
-        mergeDeletedObjects(with: execution.4)
+        mergeStoreChanges(deleted: execution.1, updated: execution.2)
         let result = CleanDataDeletionResult(
-            bgReadingCount: execution.0,
-            treatmentCount: execution.1,
-            deviceStatusCount: execution.2,
-            calibrationCount: execution.3,
+            bgReadingCount: execution.0[0],
+            treatmentCount: execution.0[1],
+            deviceStatusCount: execution.0[2],
+            calibrationCount: execution.0[3],
             completedAt: Date(),
-            storeSizeBeforeInBytes: execution.5,
-            storeSizeAfterInBytes: execution.6,
-            oldestRemainingBgReadingDate: execution.7,
-            oldestRemainingTreatmentDate: execution.8
+            storeSizeBeforeInBytes: execution.3,
+            storeSizeAfterInBytes: execution.4,
+            oldestRemainingBgReadingDate: execution.5,
+            oldestRemainingTreatmentDate: execution.6
         )
+        if result.calibrationCount > 0 || result.bgReadingCount > 0 {
+            await MainActor.run {
+                NotificationCenter.default.post(name: .historicalGlucoseDataDeleted, object: nil)
+            }
+        }
         trace(
-            "in cleanDataDelete, completed. duration = %{public}@ ms, BG readings = %{public}@, treatments = %{public}@, Nightscout devicestatus = %{public}@, unused calibrations = %{public}@, store bytes before = %{public}@, store bytes after = %{public}@",
+            "in cleanDataDelete, completed. duration = %{public}@ ms, BG readings = %{public}@, treatments = %{public}@, Nightscout devicestatus = %{public}@, calibrations = %{public}@, store bytes before = %{public}@, store bytes after = %{public}@",
             log: log,
             category: ConstantsLog.categoryDataManagement,
             type: .info,
@@ -400,7 +358,7 @@ final class DataManagementService: @unchecked Sendable {
             return (deviceStatusResult.count, profiles.count, deletedObjectIDURLs)
         }
 
-        mergeDeletedObjects(with: execution.2)
+        mergeStoreChanges(deleted: execution.2)
         return (execution.0, execution.1)
     }
 
@@ -425,30 +383,30 @@ final class DataManagementService: @unchecked Sendable {
         return request
     }
 
-    private func calibrationFetchRequest(
+    private func calibrationDeletionRequest(
+        selection: CleanDataSelection,
         fromDate: Date?,
-        throughDate: Date,
-        afterDeletingSelectedBgReadings: Bool
-    ) -> NSFetchRequest<NSFetchRequestResult> {
+        throughDate: Date
+    ) -> NSFetchRequest<NSFetchRequestResult>? {
+        guard selection.includesCalibrations || selection.includesBgReadings else { return nil }
+
         let request = NSFetchRequest<NSFetchRequestResult>(entityName: "Calibration")
-        var predicates = [datePredicate(key: #keyPath(Calibration.timeStamp), fromDate: fromDate, throughDate: throughDate)]
-        if afterDeletingSelectedBgReadings {
-            if let fromDate {
-                predicates.append(NSPredicate(
-                    format: "SUBQUERY(bgreadings, $reading, $reading.timeStamp < %@ OR $reading.timeStamp > %@).@count == 0",
-                    fromDate as NSDate,
-                    throughDate as NSDate
-                ))
-            } else {
-                predicates.append(NSPredicate(
-                    format: "SUBQUERY(bgreadings, $reading, $reading.timeStamp > %@).@count == 0",
-                    throughDate as NSDate
-                ))
-            }
+        let dates = datePredicate(key: #keyPath(Calibration.timeStamp), fromDate: fromDate, throughDate: throughDate)
+        if selection.includesCalibrations {
+            request.predicate = dates
         } else {
-            predicates.append(NSPredicate(format: "bgreadings.@count == 0"))
+            // Keep calibrations still linked to readings outside the selected dates.
+            let unused: NSPredicate
+            if let fromDate {
+                unused = NSPredicate(
+                    format: "SUBQUERY(bgreadings, $reading, $reading.timeStamp < %@ OR $reading.timeStamp > %@).@count == 0",
+                    fromDate as NSDate, throughDate as NSDate
+                )
+            } else {
+                unused = NSPredicate(format: "SUBQUERY(bgreadings, $reading, $reading.timeStamp > %@).@count == 0", throughDate as NSDate)
+            }
+            request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [dates, unused])
         }
-        request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
         return request
     }
 
@@ -544,6 +502,38 @@ final class DataManagementService: @unchecked Sendable {
 
     // MARK: - Deletion Helpers
 
+    private func deleteManagedObjects(
+        _ requests: [NSFetchRequest<NSFetchRequestResult>],
+        on context: NSManagedObjectContext
+    ) throws -> (deleted: [URL], updated: [URL]) {
+        if context.hasChanges { try context.save() }
+        do {
+            // Fetch before changing any relationships so the unused calibration predicate
+            // selects the same records as the preview.
+            let objects = try requests.flatMap { try context.fetch($0).compactMap { $0 as? NSManagedObject } }
+            for object in objects {
+                if let reading = object as? BgReading {
+                    reading.calibration = nil
+                }
+                if let calibration = object as? Calibration {
+                    for case let reading as BgReading in calibration.bgreadings {
+                        reading.calibration = nil
+                        reading.calibrationFlag = false
+                    }
+                }
+                context.delete(object)
+            }
+            context.processPendingChanges()
+            let deleted = context.deletedObjects.map { $0.objectID.uriRepresentation() }
+            let updated = context.updatedObjects.map { $0.objectID.uriRepresentation() }
+            try context.save()
+            return (deleted, updated)
+        } catch {
+            context.rollback()
+            throw error
+        }
+    }
+
     private func executeBatchDelete(
         fetchRequest: NSFetchRequest<NSFetchRequestResult>,
         on context: NSManagedObjectContext
@@ -589,13 +579,14 @@ final class DataManagementService: @unchecked Sendable {
         if let savedError { throw savedError }
     }
 
-    private func mergeDeletedObjects(with objectIDURLs: [URL]) {
-        let coordinator = coreDataManager.privateManagedObjectContext.persistentStoreCoordinator
-        let objectIDs = objectIDURLs.compactMap { coordinator?.managedObjectID(forURIRepresentation: $0) }
-        guard !objectIDs.isEmpty else { return }
+    private func mergeStoreChanges(deleted: [URL], updated: [URL] = []) {
+        guard let coordinator = coreDataManager.privateManagedObjectContext.persistentStoreCoordinator else { return }
+        let deletedIDs = deleted.compactMap { coordinator.managedObjectID(forURIRepresentation: $0) }
+        let updatedIDs = updated.compactMap { coordinator.managedObjectID(forURIRepresentation: $0) }
+        guard !deletedIDs.isEmpty || !updatedIDs.isEmpty else { return }
         coreDataManager.mainManagedObjectContext.performAndWait {
             NSManagedObjectContext.mergeChanges(
-                fromRemoteContextSave: [NSDeletedObjectsKey: objectIDs],
+                fromRemoteContextSave: [NSDeletedObjectsKey: deletedIDs, NSUpdatedObjectsKey: updatedIDs],
                 into: [coreDataManager.mainManagedObjectContext]
             )
         }
