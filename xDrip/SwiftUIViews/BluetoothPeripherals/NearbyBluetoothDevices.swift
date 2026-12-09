@@ -133,6 +133,7 @@ struct NearbyBluetoothDevicesSection: View {
 
     @StateObject private var scanner = NearbyBluetoothDeviceScanner()
     @State private var search = ""
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         let devices = scanner.devices.filter { !excludedIDs.contains($0.id) }
@@ -144,6 +145,7 @@ struct NearbyBluetoothDevicesSection: View {
             TextField(Texts_BluetoothPeripheralView.filterNearbyDevices, text: $search)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .focused($searchFocused)
         }
 
         if scanner.bluetoothState == .poweredOff {
@@ -186,6 +188,7 @@ struct NearbyBluetoothDevicesSection: View {
 
             ForEach(devices) { device in
                 Button {
+                    searchFocused = false
                     onPick(device)
                 } label: {
                     HStack {
